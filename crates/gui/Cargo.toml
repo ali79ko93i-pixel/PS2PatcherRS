@@ -1,0 +1,20 @@
+[package]
+name = "ps2patcher-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "PS2PatcherRS"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ps2patcher-core.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
