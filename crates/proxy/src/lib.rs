@@ -648,7 +648,7 @@ pub unsafe extern "system" fn XInputGetDSoundAudioDeviceGuids(
 ) -> u32 {
     let cfg = load_config();
     if dwUserIndex != cfg.xinput_slot {
-        return real_xinput::set_state(dwUserIndex, _pVibration);
+        return ERROR_DEVICE_NOT_CONNECTED;
     }
     ERROR_SUCCESS
 }
