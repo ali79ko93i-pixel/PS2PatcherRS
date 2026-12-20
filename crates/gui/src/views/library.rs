@@ -38,7 +38,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             });
             ui.label(
-                egui::RichText::new(ar("يبحث تلقائياً في C/D/E/F:\Games وSteam وEpic وGOG ويضيف كل الألعاب المكتشفة."))
+                egui::RichText::new(ar("يبحث تلقائياً في C/D/E/F:\\Games وSteam وEpic وGOG ويضيف كل الألعاب المكتشفة."))
                     .color(TEXT_MUTED)
                     .size(12.5),
             );
