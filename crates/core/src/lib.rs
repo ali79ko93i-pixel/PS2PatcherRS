@@ -217,6 +217,8 @@ pub struct GameScanReport {
     pub recommended_exe_idx: Option<usize>,
     pub sdl_db_files: Vec<PathBuf>,
     pub config_hints: Vec<PathBuf>,
+    pub plugin_xinput_dlls: Vec<String>,
+    pub plugin_dirs: Vec<PathBuf>,
     pub already_patched: bool,
     pub detected_engine: String,
 }
@@ -302,6 +304,8 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
     let mut exes = Vec::new();
     let mut sdl_db_files = Vec::new();
     let mut config_hints = Vec::new();
+    let mut plugin_xinput_set: BTreeSet<String> = BTreeSet::new();
+    let mut plugin_dirs_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut detected_engine = "عام (Windows PC)".to_string();
 
     walk_dir(game_dir, game_dir, 0, 4, &mut |path, rel_name, depth| {
@@ -329,6 +333,19 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
         {
             if config_hints.len() < 12 {
                 config_hints.push(path.to_path_buf());
+            }
+        } else if fname.ends_with(".dll")
+            && (fname.contains("xinputinterface")
+                || fname.contains("incontrol")
+                || fname.contains("rewired")
+                || fname.contains("sdl2"))
+        {
+            let (_a, imp) = inspect_pe(path);
+            for d in imp {
+                plugin_xinput_set.insert(d);
+            }
+            if let Some(parent) = path.parent() {
+                plugin_dirs_set.insert(parent.to_path_buf());
             }
         } else if fname.ends_with(".exe") && !is_ignored_exe(&fname) && depth <= 3 {
             let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -361,6 +378,8 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
         recommended_exe_idx,
         sdl_db_files,
         config_hints,
+        plugin_xinput_dlls: plugin_xinput_set.into_iter().collect(),
+        plugin_dirs: plugin_dirs_set.into_iter().collect(),
         already_patched,
         detected_engine,
     })
@@ -496,13 +515,20 @@ pub fn patch_game(
     };
     let mut actions = Vec::new();
 
-    // Determine which xinput*.dll filenames to install
-    let dll_names: Vec<String> = if !exe.xinput_imports.is_empty() {
-        exe.xinput_imports.clone()
-    } else {
-        // Safe default for most modern/classic Windows games when imports are loaded dynamically
-        vec!["xinput1_3.dll".to_string(), "xinput1_4.dll".to_string()]
-    };
+    // Determine which xinput*.dll filenames to install (always covers Unity/InControl xinput9_1_0.dll)
+    let mut dll_set: BTreeSet<String> = BTreeSet::new();
+    for d in &exe.xinput_imports {
+        dll_set.insert(d.clone());
+    }
+    for d in &report.plugin_xinput_dlls {
+        dll_set.insert(d.clone());
+    }
+    if dll_set.is_empty() || report.detected_engine == "Unity Engine" {
+        dll_set.insert("xinput1_3.dll".to_string());
+        dll_set.insert("xinput1_4.dll".to_string());
+        dll_set.insert("xinput9_1_0.dll".to_string());
+    }
+    let dll_names: Vec<String> = dll_set.into_iter().collect();
 
     for dll_name in &dll_names {
         let dest = target_dir.join(dll_name);
@@ -519,6 +545,28 @@ pub fn patch_game(
         fs::copy(&proxy_src, &dest)
             .with_context(|| format!("تعذّر نسخ {} إلى مجلد اللعبة", dll_name))?;
         actions.push(format!("تم إضافة {} ({})", dll_name, exe.arch.label()));
+    }
+
+    // Also copy proxy DLLs into Unity plugin dirs (e.g. *_Data/Plugins/x86_64) when found
+    for (pidx, pdir) in report.plugin_dirs.iter().enumerate() {
+        if pdir == target_dir {
+            continue;
+        }
+        for dll_name in &dll_names {
+            let dest = pdir.join(dll_name);
+            if dest.exists() {
+                let bkp = backup_dir.join(format!("orig_plugin{}_{}", pidx, dll_name));
+                fs::copy(&dest, &bkp)?;
+                manifest.backed_up_files.push(BackedUpFile {
+                    original: dest.clone(),
+                    backup: bkp,
+                });
+            } else {
+                manifest.installed_files.push(dest.clone());
+            }
+            let _ = fs::copy(&proxy_src, &dest);
+        }
+        actions.push(format!("تمت إضافة وسيط XInput داخل مجلد الإضافات ({})", pdir.file_name().and_then(|s| s.to_str()).unwrap_or("Plugins")));
     }
 
     // Write ps2_controller.ini next to the game EXE
