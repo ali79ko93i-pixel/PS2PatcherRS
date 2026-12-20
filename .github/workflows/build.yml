@@ -1,0 +1,47 @@
+name: Build PS2PatcherRS (Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x64 + x86 targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build 64-bit XInput proxy DLL
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ps2patcher-proxy
+
+      - name: Build 32-bit XInput proxy DLL
+        run: cargo build --release --target i686-pc-windows-msvc -p ps2patcher-proxy
+
+      - name: Build PS2PatcherRS GUI (x64)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ps2patcher-gui
+
+      - name: Stage release bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/payload/x64 | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/payload/x86 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/PS2PatcherRS.exe dist/PS2PatcherRS.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/ps2_xinput_proxy.dll dist/payload/x64/ps2_xinput_proxy.dll
+          Copy-Item target/i686-pc-windows-msvc/release/ps2_xinput_proxy.dll dist/payload/x86/ps2_xinput_proxy.dll
+          if (Test-Path README.md) { Copy-Item README.md dist/README.md }
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2PatcherRS-v1.0-windows-x64
+          path: dist/
+          retention-days: 30
