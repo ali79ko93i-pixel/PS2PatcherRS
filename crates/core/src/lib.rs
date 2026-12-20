@@ -145,11 +145,14 @@ pub struct Ps2IniConfig {
     /// 0-based hardware button index for each Ps2Button::ALL
     pub button_map: [u8; 12],
     pub deadzone: f32,
+    pub curve: f32,
     pub sensitivity: f32,
     pub invert_ly: bool,
     pub invert_ry: bool,
     pub swap_sticks: bool,
     pub swap_dpad_left_stick: bool,
+    pub combo_swap_dpad: bool,
+    pub debug_log: bool,
     pub right_axis: RightAxisLayout,
 }
 
@@ -161,11 +164,14 @@ impl Default for Ps2IniConfig {
             // Common Twin USB / PS2 adapter layout
             button_map: [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11],
             deadzone: 0.08,
+            curve: 1.0,
             sensitivity: 1.0,
             invert_ly: false,
             invert_ry: false,
             swap_sticks: false,
             swap_dpad_left_stick: false,
+            combo_swap_dpad: true,
+            debug_log: false,
             right_axis: RightAxisLayout::ZAndR,
         }
     }
@@ -174,13 +180,22 @@ impl Default for Ps2IniConfig {
 impl Ps2IniConfig {
     pub fn to_ini_string(&self) -> String {
         let mut s = String::new();
-        s.push_str("# PS2PatcherRS v1.0 - إعدادات يد PS2 لهذه اللعبة\n");
+        s.push_str("# PS2PatcherRS v2.0 - إعدادات يد PS2 لهذه اللعبة (يدعم التحديث الفوري)\n");
         s.push_str(&format!("joystick_id={}\n", self.joystick_id));
         s.push_str(&format!("xinput_slot={}\n", self.xinput_slot));
         s.push_str(&format!("deadzone={:.3}\n", self.deadzone.clamp(0.0, 0.45)));
+        s.push_str(&format!("curve={:.3}\n", self.curve.clamp(0.5, 3.0)));
         s.push_str(&format!(
             "sensitivity={:.3}\n",
             self.sensitivity.clamp(0.5, 1.5)
+        ));
+        s.push_str(&format!(
+            "combo_swap_dpad={}\n",
+            if self.combo_swap_dpad { 1 } else { 0 }
+        ));
+        s.push_str(&format!(
+            "debug_log={}\n",
+            if self.debug_log { 1 } else { 0 }
         ));
         s.push_str(&format!("invert_ly={}\n", if self.invert_ly { 1 } else { 0 }));
         s.push_str(&format!("invert_ry={}\n", if self.invert_ry { 1 } else { 0 }));
@@ -221,6 +236,7 @@ pub struct GameScanReport {
     pub plugin_dirs: Vec<PathBuf>,
     pub already_patched: bool,
     pub detected_engine: String,
+    pub conflict_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +323,7 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
     let mut plugin_xinput_set: BTreeSet<String> = BTreeSet::new();
     let mut plugin_dirs_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut detected_engine = "عام (Windows PC)".to_string();
+    let mut conflict_warnings: Vec<String> = Vec::new();
 
     walk_dir(game_dir, game_dir, 0, 4, &mut |path, rel_name, depth| {
         let fname = path
@@ -325,6 +342,9 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
             }
         }
 
+        if fname == "x360ce.ini" || fname == "x360ce.exe" {
+            conflict_warnings.push(format!("تم العثور على {} (قد يتعارض مع الوسيط)", fname));
+        }
         if fname == "gamecontrollerdb.txt" {
             sdl_db_files.push(path.to_path_buf());
         } else if (fname.contains("input") || fname.contains("controller") || fname.contains("gamepad"))
@@ -382,6 +402,7 @@ pub fn scan_game_folder(game_dir: &Path) -> Result<GameScanReport> {
         plugin_dirs: plugin_dirs_set.into_iter().collect(),
         already_patched,
         detected_engine,
+        conflict_warnings,
     })
 }
 
@@ -823,3 +844,226 @@ mod winmm_host {
 }
 
 pub use winmm_host::{list_devices, poll_device};
+
+// ---------------------------------------------------------------------------
+// Presets & Persistent Game Library (`data/library.json`)
+// ---------------------------------------------------------------------------
+
+impl Ps2IniConfig {
+    pub fn preset_platformer() -> Self {
+        let mut c = Self::default();
+        c.deadzone = 0.12;
+        c.curve = 1.0;
+        c.swap_dpad_left_stick = false;
+        c
+    }
+
+    pub fn preset_fps() -> Self {
+        let mut c = Self::default();
+        c.deadzone = 0.05;
+        c.curve = 1.6;
+        c.sensitivity = 1.15;
+        c
+    }
+
+    pub fn preset_racing() -> Self {
+        let mut c = Self::default();
+        c.deadzone = 0.04;
+        c.curve = 0.9;
+        c.sensitivity = 1.05;
+        c
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub engine: String,
+    pub patched: bool,
+}
+
+fn library_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("data").join("library.json")
+}
+
+pub fn load_library() -> Vec<LibraryEntry> {
+    let p = library_path();
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_library(entries: &[LibraryEntry]) {
+    let p = library_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(entries) {
+        let _ = fs::write(&p, json);
+    }
+}
+
+pub fn upsert_library_entry(entries: &mut Vec<LibraryEntry>, entry: LibraryEntry) {
+    if let Some(existing) = entries.iter_mut().find(|e| e.path == entry.path) {
+        *existing = entry;
+    } else {
+        entries.insert(0, entry);
+    }
+    save_library(entries);
+}
+
+pub fn read_proxy_log(exe_path: &Path) -> Option<String> {
+    let dir = exe_path.parent()?;
+    let log_path = dir.join("ps2_proxy_log.txt");
+    let text = fs::read_to_string(log_path).ok()?;
+    let lines: Vec<&str> = text.lines().rev().take(40).collect();
+    Some(lines.into_iter().rev().collect::<Vec<&str>>().join("\n"))
+}
+
+pub fn save_ini_only(exe_path: &Path, cfg: &Ps2IniConfig) -> Result<PathBuf> {
+    let dir = exe_path
+        .parent()
+        .ok_or_else(|| anyhow!("مسار اللعبة غير صالح"))?;
+    let ini_path = dir.join(CONFIG_FILE_NAME);
+    fs::write(&ini_path, cfg.to_ini_string()).context("تعذّر حفظ ps2_controller.ini")?;
+    Ok(ini_path)
+}
+
+pub fn load_ini_from_exe(exe_path: &Path) -> Option<Ps2IniConfig> {
+    let dir = exe_path.parent()?;
+    let text = fs::read_to_string(dir.join(CONFIG_FILE_NAME)).ok()?;
+    let mut cfg = Ps2IniConfig::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let as_bool = val == "1" || val.eq_ignore_ascii_case("true");
+        match key.as_str() {
+            "joystick_id" => { if let Ok(n) = val.parse::<i32>() { cfg.joystick_id = n; } }
+            "xinput_slot" => { if let Ok(n) = val.parse::<u32>() { cfg.xinput_slot = n.min(3); } }
+            "deadzone" => { if let Ok(n) = val.parse::<f32>() { cfg.deadzone = n.clamp(0.0, 0.45); } }
+            "curve" => { if let Ok(n) = val.parse::<f32>() { cfg.curve = n.clamp(0.5, 3.0); } }
+            "sensitivity" => { if let Ok(n) = val.parse::<f32>() { cfg.sensitivity = n.clamp(0.5, 1.5); } }
+            "invert_ly" => cfg.invert_ly = as_bool,
+            "invert_ry" => cfg.invert_ry = as_bool,
+            "swap_sticks" => cfg.swap_sticks = as_bool,
+            "swap_dpad_left_stick" => cfg.swap_dpad_left_stick = as_bool,
+            "combo_swap_dpad" => cfg.combo_swap_dpad = as_bool,
+            "debug_log" => cfg.debug_log = as_bool,
+            "right_axis" => {
+                cfg.right_axis = match val.to_ascii_lowercase().as_str() {
+                    "rz" => RightAxisLayout::RAndZ,
+                    "uv" => RightAxisLayout::UAndV,
+                    _ => RightAxisLayout::ZAndR,
+                };
+            }
+            _ => {
+                for btn in Ps2Button::ALL {
+                    if key == btn.key() {
+                        if let Ok(n) = val.parse::<u8>() {
+                            if n < 32 {
+                                cfg.button_map[btn.index()] = n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(cfg)
+}
+
+pub fn remove_library_entry(entries: &mut Vec<LibraryEntry>, path: &Path) {
+    entries.retain(|e| e.path != path);
+    save_library(entries);
+}
+
+pub fn open_folder_in_explorer(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Automatically discover installed Windows games across common drive/launcher directories.
+pub fn auto_discover_games(extra_roots: &[PathBuf]) -> Vec<LibraryEntry> {
+    let mut roots: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Games"),
+        PathBuf::from(r"D:\Games"),
+        PathBuf::from(r"E:\Games"),
+        PathBuf::from(r"F:\Games"),
+        PathBuf::from(r"C:\GOG Games"),
+        PathBuf::from(r"D:\GOG Games"),
+        PathBuf::from(r"E:\GOG Games"),
+        PathBuf::from(r"C:\Program Files\Epic Games"),
+        PathBuf::from(r"D:\Epic Games"),
+        PathBuf::from(r"E:\Epic Games"),
+        PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common"),
+        PathBuf::from(r"D:\SteamLibrary\steamapps\common"),
+        PathBuf::from(r"E:\SteamLibrary\steamapps\common"),
+        PathBuf::from(r"F:\SteamLibrary\steamapps\common"),
+    ];
+    for r in extra_roots {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
+
+    let mut found: Vec<LibraryEntry> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for root_dir in roots {
+        if !root_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Ok(rep) = scan_game_folder(&path) {
+                if !rep.exes.is_empty() && seen.insert(path.clone()) {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Game")
+                        .to_string();
+                    found.push(LibraryEntry {
+                        name,
+                        path,
+                        engine: rep.detected_engine,
+                        patched: rep.already_patched,
+                    });
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found
+}
+
+pub fn clear_proxy_log(exe_path: &Path) {
+    if let Some(dir) = exe_path.parent() {
+        let _ = fs::remove_file(dir.join("ps2_proxy_log.txt"));
+    }
+}

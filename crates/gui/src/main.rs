@@ -5,8 +5,9 @@ mod views;
 
 use eframe::egui::{self, vec2, IconData, RichText, Stroke};
 use ps2patcher_core::{
-    list_devices, patch_game, poll_device, scan_game_folder, uninstall_patch, GameScanReport,
-    JoystickDevice, Ps2Button, Ps2IniConfig, RawPadState,
+    list_devices, load_ini_from_exe, load_library, open_folder_in_explorer, patch_game, poll_device, read_proxy_log, remove_library_entry, save_ini_only, scan_game_folder,
+    uninstall_patch, upsert_library_entry, GameScanReport, JoystickDevice, LibraryEntry, Ps2Button,
+    Ps2IniConfig, RawPadState,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use theme::{ar, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_PANEL, BO
 pub enum ActiveTab {
     Patcher,
     Controller,
+    Library,
 }
 
 pub struct AppState {
@@ -30,7 +32,9 @@ pub struct AppState {
     pub raw_pad: RawPadState,
     pub pad_connected: bool,
     pub capture_slot: Option<Ps2Button>,
+    pub library: Vec<LibraryEntry>,
     pub last_actions: Vec<String>,
+    pub proxy_log_preview: Option<String>,
     pub last_notice: Option<(String, bool)>,
 }
 
@@ -41,6 +45,7 @@ impl AppState {
             .iter()
             .position(|d| d.looks_like_ps2)
             .unwrap_or(0);
+        let library = load_library();
         Self {
             tab: ActiveTab::Patcher,
             game_dir_input: String::new(),
@@ -53,7 +58,9 @@ impl AppState {
             raw_pad: RawPadState::default(),
             pad_connected: false,
             capture_slot: None,
+            library,
             last_actions: Vec::new(),
+            proxy_log_preview: None,
             last_notice: None,
         }
     }
@@ -85,7 +92,28 @@ impl AppState {
         match scan_game_folder(&path) {
             Ok(rep) => {
                 let exe_count = rep.exes.len();
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Game")
+                    .to_string();
+                upsert_library_entry(
+                    &mut self.library,
+                    LibraryEntry {
+                        name,
+                        path: path.clone(),
+                        engine: rep.detected_engine.clone(),
+                        patched: rep.already_patched,
+                    },
+                );
                 self.selected_exe_idx = rep.recommended_exe_idx.unwrap_or(0);
+                if let Some(loaded) = rep.exes.get(self.selected_exe_idx).and_then(|e| load_ini_from_exe(&e.path)) {
+                    self.config = loaded;
+                }
+                self.proxy_log_preview = rep
+                    .exes
+                    .get(self.selected_exe_idx)
+                    .and_then(|e| read_proxy_log(&e.path));
                 self.last_notice = Some((
                     format!("تم الفحص: {} ملف تشغيل ({})", exe_count, rep.detected_engine),
                     false,
@@ -98,6 +126,45 @@ impl AppState {
                 self.scan = None;
             }
         }
+    }
+
+    pub fn save_ini_hot(&mut self) {
+        let Some(ref rep) = self.scan else {
+            self.last_notice = Some(("افحص مجلد اللعبة أولاً".to_string(), true));
+            return;
+        };
+        let Some(exe) = rep.exes.get(self.selected_exe_idx) else {
+            return;
+        };
+        match save_ini_only(&exe.path, &self.config) {
+            Ok(_) => {
+                self.last_notice = Some((
+                    "تم حفظ ps2_controller.ini — سيتطبّق فوراً داخل اللعبة (Hot-Reload).".to_string(),
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.last_notice = Some((e.to_string(), true));
+            }
+        }
+    }
+
+    pub fn open_current_folder(&self) {
+        if let Some(ref rep) = self.scan {
+            open_folder_in_explorer(&rep.game_dir);
+        }
+    }
+
+    pub fn remove_from_library(&mut self, path: &PathBuf) {
+        remove_library_entry(&mut self.library, path);
+    }
+
+    pub fn refresh_log(&mut self) {
+        self.proxy_log_preview = self
+            .scan
+            .as_ref()
+            .and_then(|rep| rep.exes.get(self.selected_exe_idx))
+            .and_then(|e| read_proxy_log(&e.path));
     }
 
     pub fn run_patch(&mut self) {
@@ -120,11 +187,26 @@ impl AppState {
         ) {
             Ok(actions) => {
                 self.last_actions = actions;
-                if let Ok(updated) = scan_game_folder(&rep.game_dir) {
+                let dir = rep.game_dir.clone();
+                if let Ok(updated) = scan_game_folder(&dir) {
+                    let name = dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Game")
+                        .to_string();
+                    upsert_library_entry(
+                        &mut self.library,
+                        LibraryEntry {
+                            name,
+                            path: dir,
+                            engine: updated.detected_engine.clone(),
+                            patched: true,
+                        },
+                    );
                     self.scan = Some(updated);
                 }
                 self.last_notice = Some((
-                    "تم تفعيل دعم يد PS2 داخل اللعبة! يمكنك إغلاق التطبيق وتشغيل اللعبة مباشرة.".to_string(),
+                    "تم التفعيل! أغلق التطبيق وشغّل اللعبة مباشرة.".to_string(),
                     false,
                 ));
             }
@@ -143,6 +225,20 @@ impl AppState {
             Ok(count) => {
                 self.last_actions = vec![format!("تم استرجاع/إزالة {} ملف بنجاح", count)];
                 if let Ok(updated) = scan_game_folder(&dir) {
+                    let name = dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Game")
+                        .to_string();
+                    upsert_library_entry(
+                        &mut self.library,
+                        LibraryEntry {
+                            name,
+                            path: dir,
+                            engine: updated.detected_engine.clone(),
+                            patched: false,
+                        },
+                    );
                     self.scan = Some(updated);
                 }
                 self.last_notice = Some(("تمت إزالة التعديل واسترجاع الملفات الأصلية".to_string(), false));
@@ -154,10 +250,7 @@ impl AppState {
     }
 
     fn poll_input(&mut self) {
-        let joy_id = self
-            .selected_device()
-            .map(|d| d.id)
-            .unwrap_or(0);
+        let joy_id = self.selected_device().map(|d| d.id).unwrap_or(0);
         if let Some(raw) = poll_device(joy_id, self.config.right_axis) {
             self.pad_connected = true;
             self.raw_pad = raw;
@@ -216,11 +309,12 @@ impl eframe::App for Ps2PatcherApp {
                             .size(18.0)
                             .strong(),
                     );
-                    ui.label(RichText::new("v1.1").color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new("v3.0").color(TEXT_MUTED).size(12.0));
                     ui.add_space(22.0);
                     for (tab, label) in [
-                        (ActiveTab::Patcher, "فحص وتعديل اللعبة"),
-                        (ActiveTab::Controller, "ضبط ومعاينة اليد"),
+                        (ActiveTab::Patcher, "فحص وتعديل"),
+                        (ActiveTab::Controller, "ضبط اليد"),
+                        (ActiveTab::Library, "مكتبة الألعاب"),
                     ] {
                         let active = self.state.tab == tab;
                         let text = RichText::new(ar(label))
@@ -247,7 +341,7 @@ impl eframe::App for Ps2PatcherApp {
                         ui.label(RichText::new(ar(msg)).color(col).size(12.5));
                     } else {
                         ui.label(
-                            RichText::new(ar("اختر مجلد اللعبة لإضافة دعم يد PS2 مباشرةً بدون برنامج في الخلفية."))
+                            RichText::new(ar("اختر مجلد اللعبة لإضافة دعم يد PS2 مباشرةً — بدون برنامج في الخلفية."))
                                 .color(TEXT_MUTED)
                                 .size(12.0),
                         );
@@ -258,6 +352,7 @@ impl eframe::App for Ps2PatcherApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.state.tab {
             ActiveTab::Patcher => views::patcher::show(ui, &mut self.state),
             ActiveTab::Controller => views::tester::show(ui, &mut self.state),
+            ActiveTab::Library => views::library::show(ui, &mut self.state),
         });
     }
 }
@@ -277,9 +372,9 @@ fn load_window_icon() -> Option<IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("PS2PatcherRS v1.1")
-        .with_inner_size(vec2(860.0, 590.0))
-        .with_min_inner_size(vec2(720.0, 480.0));
+        .with_title("PS2PatcherRS v3.0")
+        .with_inner_size(vec2(900.0, 610.0))
+        .with_min_inner_size(vec2(740.0, 490.0));
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

@@ -10,10 +10,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     let mut scan_clicked = false;
     let mut patch_clicked = false;
     let mut uninstall_clicked = false;
+    let mut refresh_log_clicked = false;
+    let mut clear_log_clicked = false;
+    let mut save_ini_clicked = false;
+    let mut open_folder_clicked = false;
     let mut new_exe_idx: Option<usize> = None;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        // Folder picker & scan card
         card_frame().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(ar("1. اختر مجلد اللعبة"))
@@ -23,7 +26,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             );
             ui.label(
                 egui::RichText::new(ar(
-                    "تفحص الأداة ملفات اللعبة تلقائياً لتضيف دعم يد PS2 بجانب ملف تشغيلها — بدون الحاجة لفتح التطبيق أثناء اللعب.",
+                    "تفحص الأداة ملفات .exe وإضافات Unity/Plugins وتُضيف الوسيط المطابق مع دعم XInputGetStateEx (@100).",
                 ))
                 .color(TEXT_MUTED)
                 .size(12.5),
@@ -57,7 +60,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                     );
                     status_pill(ui, &rep.detected_engine, ACCENT_BLUE);
                     if rep.already_patched {
-                        status_pill(ui, "معدّلة سابقاً", ACCENT_GREEN);
+                        status_pill(ui, "معدّلة", ACCENT_GREEN);
+                    }
+                    if !rep.plugin_dirs.is_empty() {
+                        status_pill(
+                            ui,
+                            &format!("مجلدات Plugins: {}", rep.plugin_dirs.len()),
+                            ACCENT_AMBER,
+                        );
                     }
                     if !rep.sdl_db_files.is_empty() {
                         status_pill(
@@ -75,16 +85,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                             .color(ACCENT_RED),
                     );
                 } else {
-                    ui.label(
-                        egui::RichText::new(ar("اختر ملف تشغيل اللعبة الرئيسي:"))
-                            .color(TEXT_MUTED)
-                            .size(12.5),
-                    );
-                    ui.add_space(4.0);
                     for (i, exe) in rep.exes.iter().enumerate() {
                         let selected = i == state.selected_exe_idx;
                         let imports_text = if exe.xinput_imports.is_empty() {
-                            "XInput ديناميكي (سيُضاف xinput1_3 & xinput1_4)".to_string()
+                            "XInput ديناميكي (xinput1_3 & 1_4 & 9_1_0)".to_string()
                         } else {
                             exe.xinput_imports.join(", ")
                         };
@@ -99,7 +103,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                             .rounding(Rounding::same(8.0))
                             .inner_margin(egui::Margin::same(10.0))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.selectable_label(selected, &exe.rel_name).clicked() {
                                         new_exe_idx = Some(i);
                                     }
@@ -115,25 +119,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                     }
                 }
 
-                if !rep.config_hints.is_empty() {
+                if !rep.conflict_warnings.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(ar(&format!(
-                            "ملفات إعدادات تحكم مكتشفة: {}",
-                            rep.config_hints.len()
-                        )))
-                        .color(ACCENT_AMBER)
-                        .size(12.5),
-                    );
+                    for w in &rep.conflict_warnings {
+                        ui.label(egui::RichText::new(ar(&format!("⚠ {}", w))).color(ACCENT_AMBER).size(12.5));
+                    }
                 }
-
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if !rep.sdl_db_files.is_empty() {
                     ui.checkbox(
                         &mut state.patch_sdl,
                         ar("إضافة تعريف يد PS2 إلى gamecontrollerdb.txt أيضاً"),
                     );
                 }
+                ui.checkbox(
+                    &mut state.config.debug_log,
+                    ar("تفعيل سجل التشخيص (ps2_proxy_log.txt) داخل مجلد اللعبة"),
+                );
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -162,6 +164,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                             uninstall_clicked = true;
                         }
                     }
+                    if rep.already_patched && ui.button(ar("حفظ الإعدادات فوراً")).clicked() {
+                        save_ini_clicked = true;
+                    }
+                    if ui.button(ar("فتح المجلد")).clicked() {
+                        open_folder_clicked = true;
+                    }
+                    if ui.button(ar("تحديث السجل")).clicked() {
+                        refresh_log_clicked = true;
+                    }
+                    if state.proxy_log_preview.is_some() && ui.button(ar("مسح السجل")).clicked() {
+                        clear_log_clicked = true;
+                    }
                 });
             });
         }
@@ -175,10 +189,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                         .size(14.5)
                         .strong(),
                 );
-                ui.add_space(4.0);
                 for act in &state.last_actions {
                     ui.label(egui::RichText::new(ar(&format!("• {}", act))).color(TEXT_PRIMARY));
                 }
+            });
+        }
+
+        if let Some(ref log_text) = state.proxy_log_preview {
+            ui.add_space(10.0);
+            card_frame().show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(ar("سجل تشخيص الوسيط (ps2_proxy_log.txt)"))
+                        .color(ACCENT_AMBER)
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut log_text.clone())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
             });
         }
     });
@@ -191,11 +222,29 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     }
     if let Some(i) = new_exe_idx {
         state.selected_exe_idx = i;
+        state.refresh_log();
     }
     if patch_clicked {
         state.run_patch();
     }
     if uninstall_clicked {
         state.run_uninstall();
+    }
+    if save_ini_clicked {
+        state.save_ini_hot();
+    }
+    if open_folder_clicked {
+        state.open_current_folder();
+    }
+    if refresh_log_clicked {
+        state.refresh_log();
+    }
+    if clear_log_clicked {
+        if let Some(ref rep) = state.scan {
+            if let Some(exe) = rep.exes.get(state.selected_exe_idx) {
+                ps2patcher_core::clear_proxy_log(&exe.path);
+            }
+        }
+        state.proxy_log_preview = None;
     }
 }

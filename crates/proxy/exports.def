@@ -1,0 +1,13 @@
+LIBRARY ps2_xinput_proxy
+EXPORTS
+    XInputEnable                    @1
+    XInputGetState                  @2
+    XInputSetState                  @3
+    XInputGetCapabilities           @4
+    XInputGetDSoundAudioDeviceGuids @5
+    XInputGetBatteryInformation     @7
+    XInputGetKeystroke              @8
+    XInputGetStateEx                @100
+    XInputWaitForGuideButton        @101
+    XInputCancelGuideButtonWait     @102
+    XInputPowerOffController        @103
