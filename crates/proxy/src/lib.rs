@@ -1,4 +1,4 @@
-//! PS2PatcherRS v3.0 — Standalone XInput proxy DLL (`xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll`).
+//! PS2PatcherRS v3.1 — Standalone XInput proxy DLL (`xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll`).
 //! Features:
 //! - Zero background app & zero driver (reads Windows `winmm.dll` directly inside the game).
 //! - Exports official XInput API + undocumented ordinals (`@100` `XInputGetStateEx`, `@101..103`).
@@ -156,7 +156,7 @@ impl Default for ProxyConfig {
             invert_ry: false,
             swap_sticks: false,
             swap_dpad_left_stick: false,
-            combo_swap_dpad: true,
+            combo_swap_dpad: false,
             right_axis_mode: 0,
             debug_log: false,
             btn_map: [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11],
@@ -173,10 +173,24 @@ struct CachedConfig {
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static PACKET_COUNTER: AtomicU32 = AtomicU32::new(1);
-static LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static RUNTIME_SWAP_DPAD: AtomicBool = AtomicBool::new(false);
 static COMBO_HELD: AtomicBool = AtomicBool::new(false);
+static MISS_STREAK: AtomicU32 = AtomicU32::new(0);
+static STICKY_JOY_ID: AtomicU32 = AtomicU32::new(0xFFFF);
+static LAST_GOOD_PAD: Mutex<Option<XINPUT_GAMEPAD>> = Mutex::new(None);
 static STATE_CACHE: Mutex<Option<CachedConfig>> = Mutex::new(None);
+
+const DISCONNECT_GRACE_POLLS: u32 = 90;
+
+fn same_pad(a: &XINPUT_GAMEPAD, b: &XINPUT_GAMEPAD) -> bool {
+    a.wButtons == b.wButtons
+        && a.bLeftTrigger == b.bLeftTrigger
+        && a.bRightTrigger == b.bRightTrigger
+        && a.sThumbLX == b.sThumbLX
+        && a.sThumbLY == b.sThumbLY
+        && a.sThumbRX == b.sThumbRX
+        && a.sThumbRY == b.sThumbRY
+}
 
 #[cfg(windows)]
 #[link(name = "winmm")]
@@ -197,7 +211,7 @@ fn log_line(cfg: &ProxyConfig, msg: &str) {
                 .append(true)
                 .open(log_path)
             {
-                let _ = writeln!(f, "[PS2PatcherRS v3.0] {}", msg);
+                let _ = writeln!(f, "[PS2PatcherRS v3.1] {}", msg);
             }
         }
     }
@@ -365,13 +379,20 @@ fn read_ps2_gamepad(cfg: &ProxyConfig) -> Option<XINPUT_GAMEPAD> {
     let found = if cfg.joystick_id >= 0 {
         unsafe { joyGetPosEx(cfg.joystick_id as u32, &mut info) == JOYERR_NOERROR }
     } else {
-        let max = unsafe { joyGetNumDevs() }.min(16);
+        let sticky = STICKY_JOY_ID.load(Ordering::Relaxed);
         let mut ok = false;
-        for id in 0..max {
-            info = JoyInfoEx::default();
-            if unsafe { joyGetPosEx(id, &mut info) } == JOYERR_NOERROR {
-                ok = true;
-                break;
+        if sticky < 16 {
+            ok = unsafe { joyGetPosEx(sticky, &mut info) == JOYERR_NOERROR };
+        }
+        if !ok {
+            let max = unsafe { joyGetNumDevs() }.min(16);
+            for id in 0..max {
+                info = JoyInfoEx::default();
+                if unsafe { joyGetPosEx(id, &mut info) } == JOYERR_NOERROR {
+                    STICKY_JOY_ID.store(id, Ordering::Relaxed);
+                    ok = true;
+                    break;
+                }
             }
         }
         ok
@@ -518,20 +539,49 @@ pub unsafe extern "system" fn XInputGetState(
         *pState = XINPUT_STATE::default();
         return ERROR_SUCCESS;
     }
-    let Some(pad) = read_ps2_gamepad(&cfg) else {
-        return real_xinput::get_state(dwUserIndex, pState);
-    };
-    let prev = LAST_BUTTONS.swap(pad.wButtons as u32, Ordering::Relaxed);
-    let pkt = if prev != pad.wButtons as u32 {
-        PACKET_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
-    } else {
-        PACKET_COUNTER.fetch_add(1, Ordering::Relaxed)
-    };
-    *pState = XINPUT_STATE {
-        dwPacketNumber: pkt,
-        Gamepad: pad,
-    };
-    ERROR_SUCCESS
+    match read_ps2_gamepad(&cfg) {
+        Some(pad) => {
+            MISS_STREAK.store(0, Ordering::Relaxed);
+            let changed = if let Ok(mut last) = LAST_GOOD_PAD.lock() {
+                let c = match *last {
+                    Some(prev) => !same_pad(&prev, &pad),
+                    None => true,
+                };
+                *last = Some(pad);
+                c
+            } else {
+                true
+            };
+            let pkt = if changed {
+                PACKET_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+            } else {
+                PACKET_COUNTER.load(Ordering::Relaxed)
+            };
+            *pState = XINPUT_STATE {
+                dwPacketNumber: pkt,
+                Gamepad: pad,
+            };
+            ERROR_SUCCESS
+        }
+        None => {
+            let misses = MISS_STREAK.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if misses <= DISCONNECT_GRACE_POLLS {
+                if let Ok(last) = LAST_GOOD_PAD.lock() {
+                    if let Some(prev) = *last {
+                        *pState = XINPUT_STATE {
+                            dwPacketNumber: PACKET_COUNTER.load(Ordering::Relaxed),
+                            Gamepad: prev,
+                        };
+                        return ERROR_SUCCESS;
+                    }
+                }
+            } else if misses == DISCONNECT_GRACE_POLLS + 1 {
+                STICKY_JOY_ID.store(0xFFFF, Ordering::Relaxed);
+                log_line(&cfg, "PS2 adapter disconnected after grace period");
+            }
+            real_xinput::get_state(dwUserIndex, pState)
+        }
+    }
 }
 
 #[no_mangle]
@@ -582,7 +632,11 @@ pub unsafe extern "system" fn XInputGetCapabilities(
         return real_xinput::get_caps(dwUserIndex, _dwFlags, pCapabilities);
     }
     if read_ps2_gamepad(&cfg).is_none() {
-        return real_xinput::get_caps(dwUserIndex, _dwFlags, pCapabilities);
+        let misses = MISS_STREAK.load(Ordering::Relaxed);
+        let has_prev = LAST_GOOD_PAD.lock().map(|g| g.is_some()).unwrap_or(false);
+        if !(has_prev && misses <= DISCONNECT_GRACE_POLLS) {
+            return real_xinput::get_caps(dwUserIndex, _dwFlags, pCapabilities);
+        }
     }
     *pCapabilities = XINPUT_CAPABILITIES {
         Type: 0x01,

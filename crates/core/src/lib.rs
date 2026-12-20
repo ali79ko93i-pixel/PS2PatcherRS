@@ -170,7 +170,7 @@ impl Default for Ps2IniConfig {
             invert_ry: false,
             swap_sticks: false,
             swap_dpad_left_stick: false,
-            combo_swap_dpad: true,
+            combo_swap_dpad: false,
             debug_log: false,
             right_axis: RightAxisLayout::ZAndR,
         }

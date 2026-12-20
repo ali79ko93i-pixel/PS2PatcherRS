@@ -309,7 +309,7 @@ impl eframe::App for Ps2PatcherApp {
                             .size(18.0)
                             .strong(),
                     );
-                    ui.label(RichText::new("v3.0").color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new("v3.1").color(TEXT_MUTED).size(12.0));
                     ui.add_space(22.0);
                     for (tab, label) in [
                         (ActiveTab::Patcher, "فحص وتعديل"),
@@ -372,7 +372,7 @@ fn load_window_icon() -> Option<IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("PS2PatcherRS v3.0")
+        .with_title("PS2PatcherRS v3.1")
         .with_inner_size(vec2(900.0, 610.0))
         .with_min_inner_size(vec2(740.0, 490.0));
     if let Some(icon) = load_window_icon() {
